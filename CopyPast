@@ -1,1 +1,611 @@
- 
+-- =====================================================================
+-- VW_USER_ROLE_LIST  (v2 - adds secondary role assignment columns)
+-- Safe to run on top of 01_create_vw_user_role_list.sql (CREATE OR REPLACE).
+-- Still ONE ROW PER USER_ROLE.
+--
+-- How a row is read:
+--   IS_PRIMARY = 1 -> normal role of the user. Secondary columns are NULL.
+--   IS_PRIMARY = 0 -> secondary role ASSIGNMENT:
+--        USER_*  / ROLE_* / GROUP_*   = the PRIMARY user, his role and group
+--        SECONDARY_* columns          = the user the task is assigned to
+--                                       (his own role is his active primary role)
+--        ASSIGNED_FROM_DATE / ASSIGNED_TO_DATE / REMARK = duration + reason
+--        IS_ACTIVE / AUTH_STATUS      = state of the assignment itself
+-- =====================================================================
+CREATE OR REPLACE VIEW VW_USER_ROLE_LIST AS
+SELECT
+    ur.ID                                           AS USER_ROLE_ID,
+    u.ID                                            AS USER_ID,
+    u.AGGREGATOR_ID                                 AS AGGREGATOR_ID,
+
+    -- user details
+    u.ADID                                          AS ADID,
+    u.FIRST_NAME                                    AS FIRST_NAME,
+    u.LAST_NAME                                     AS LAST_NAME,
+    TRIM(u.FIRST_NAME || ' ' || u.LAST_NAME)        AS FULL_NAME,
+    u.EMAIL_ID                                      AS EMAIL_ID,
+    u.PHONE_NUMBER                                  AS PHONE_NUMBER,
+    u.DESIGNATION                                   AS DESIGNATION,
+    u.USER_TYPE                                     AS USER_TYPE,
+    u.STATUS                                        AS USER_STATUS,
+    u.CREATED_AT                                    AS USER_CREATED_AT,
+    u.CREATED_BY                                    AS CREATED_BY,
+
+    -- user_role details
+    ur.IS_PRIMARY                                   AS IS_PRIMARY,
+    ur.IS_ACTIVE                                    AS IS_ACTIVE,
+    ur.AUTH_STATUS                                  AS AUTH_STATUS,
+    ur.RECORD_STATUS                                AS RECORD_STATUS,
+    ur.CREATED_AT                                   AS ROLE_CREATED_AT,
+
+    -- role details
+    br.ID                                           AS ROLE_ID,
+    br.BR_CODE                                      AS ROLE_CODE,
+    br.NAME                                         AS ROLE_NAME,
+
+    -- group details
+    bg.ID                                           AS GROUP_ID,
+    bg.BG_CODE                                      AS GROUP_CODE,
+    bg.NAME                                         AS GROUP_NAME,
+
+    -- ===== NEW: secondary role assignment =====
+    ur.SECONDARY_USER_ID                            AS SECONDARY_USER_ID,
+    su.ADID                                         AS SECONDARY_ADID,
+    TRIM(su.FIRST_NAME || ' ' || su.LAST_NAME)      AS SECONDARY_FULL_NAME,
+    sbr.ID                                          AS SECONDARY_ROLE_ID,
+    sbr.BR_CODE                                     AS SECONDARY_ROLE_CODE,
+    sbr.NAME                                        AS SECONDARY_ROLE_NAME,
+    ur.FROM_DATE                                    AS ASSIGNED_FROM_DATE,
+    ur.TO_DATE                                      AS ASSIGNED_TO_DATE,
+    ur.REMARK                                       AS REMARK
+FROM USER_ROLE ur
+         JOIN USERS u                       ON u.ID  = ur.USER_ID
+         JOIN BUSINESS_ROLES_MASTER br      ON br.ID = ur.ROLE_ID
+         LEFT JOIN BUSINESS_GROUP_MASTER bg ON bg.ID = br.BUSINESS_GROUP_ID
+         -- secondary user: only for secondary assignment rows (IS_PRIMARY = 0)
+         LEFT JOIN USERS su                 ON su.ID = ur.SECONDARY_USER_ID
+                                           AND ur.IS_PRIMARY = 0
+                                           AND (su.DELETED_AT IS NULL OR su.DELETED_AT = 0)
+         -- secondary user's own (active primary) role; conditioned on IS_PRIMARY = 0
+         -- so normal primary rows can never be multiplied by this join
+         LEFT JOIN USER_ROLE sur            ON sur.USER_ID = su.ID
+                                           AND ur.IS_PRIMARY = 0
+                                           AND sur.IS_PRIMARY = 1
+                                           AND sur.IS_ACTIVE = 1
+                                           AND (sur.DELETED_AT IS NULL OR sur.DELETED_AT = 0)
+         LEFT JOIN BUSINESS_ROLES_MASTER sbr ON sbr.ID = sur.ROLE_ID
+WHERE (u.DELETED_AT  IS NULL OR u.DELETED_AT  = 0)
+  AND (ur.DELETED_AT IS NULL OR ur.DELETED_AT = 0);
+
+-- Optional index to speed up the secondary list:
+-- CREATE INDEX IDX_USER_ROLE_SEC_USER ON USER_ROLE (SECONDARY_USER_ID);
+
+
+
+--------------------
+
+package com.epay.admin.portal.entity.admin;
+
+import com.epay.admin.portal.enums.AuthStatus;
+import com.epay.admin.portal.enums.UserType;
+import jakarta.persistence.*;
+import lombok.Getter;
+import lombok.NoArgsConstructor;
+import org.hibernate.annotations.Immutable;
+
+import java.util.UUID;
+
+/**
+ * Read-only mapping of VW_USER_ROLE_LIST (one row per USER_ROLE).
+ * Do NOT let hibernate.ddl-auto create/update this (use none/validate).
+ */
+@Entity
+@Immutable
+@Getter
+@NoArgsConstructor
+@Table(name = "VW_USER_ROLE_LIST")
+public class VwUserRoleList {
+
+    @Id
+    private UUID userRoleId;
+    private UUID userId;
+    private UUID aggregatorId;
+
+    @Column(name = "ADID")
+    private String adId;
+    private String firstName;
+    private String lastName;
+    private String fullName;
+    private String emailId;
+    private String phoneNumber;
+    private String designation;
+    @Enumerated(EnumType.STRING)
+    private UserType userType;
+    private String userStatus;
+    private Long userCreatedAt;
+    private String createdBy;
+
+    private Boolean isPrimary;
+    private Boolean isActive;
+    @Enumerated(EnumType.STRING)
+    private AuthStatus authStatus;
+    private String recordStatus;
+    private Long roleCreatedAt;
+
+    private UUID roleId;
+    private String roleCode;
+    private String roleName;
+
+    private UUID groupId;
+    private String groupCode;
+    private String groupName;
+
+    // ---- secondary role assignment (only filled when isPrimary = false) ----
+    private UUID secondaryUserId;
+    @Column(name = "SECONDARY_ADID")
+    private String secondaryAdId;
+    private String secondaryFullName;
+    private UUID secondaryRoleId;
+    private String secondaryRoleCode;
+    private String secondaryRoleName;
+    private Long assignedFromDate;
+    private Long assignedToDate;
+    private String remark;
+}
+
+
+----------------------
+
+
+package com.epay.admin.portal.util;
+
+import com.epay.admin.portal.enums.SystemRole;
+import com.epay.admin.portal.enums.UserListType;
+import com.epay.admin.portal.exception.AdminPortalException;
+import org.apache.commons.lang3.StringUtils;
+
+import java.util.*;
+import java.util.stream.Collectors;
+
+import static com.epay.admin.portal.enums.SystemRole.*;
+import static com.epay.admin.portal.util.AdminPortalConstants.ROLE_HIERARCHY;   // adjust to where your map lives
+
+/**
+ * Decides which roles a logged-in admin may see in the user lists.
+ *   MASTER_ADMIN      -> SUPER_ADMIN + the group admins only
+ *   SUPER_ADMIN       -> group admins + every role below them
+ *   <GROUP>_ADMIN     -> roles below that group admin (own group only)
+ * Built from ROLE_HIERARCHY so new roles only need to be added there.
+ */
+public final class UserListAccessPolicy {
+
+    // move these two to your ErrorConstants
+    public static final String ACCESS_DENIED_ERROR_CODE = "ADMIN_ACCESS_DENIED";
+    public static final String ACCESS_DENIED_ERROR_MESSAGE = "You are not allowed to view this list";
+
+    public static final Set<SystemRole> GROUP_ADMIN_ROLES =
+            Collections.unmodifiableSet(EnumSet.of(BIZ_GROUP_ADMIN, BANK_IT_GROUP_ADMIN, OPS_ITDCR_GROUP_ADMIN, CMD_GROUP_ADMIN));
+
+    /** Who may use the secondary-role list: Super Admin (approve) and Group Admins (assign). Not Master Admin. */
+    public static final Set<SystemRole> SECONDARY_ROLE_CALLERS = secondaryRoleCallers();
+
+    /** caller role -> roles the caller is allowed to search */
+    public static final Map<SystemRole, Set<SystemRole>> SEARCH_SCOPE;
+
+    static {
+        Map<SystemRole, Set<SystemRole>> scope = new EnumMap<>(SystemRole.class);
+
+        Set<SystemRole> master = EnumSet.of(SUPER_ADMIN);
+        master.addAll(GROUP_ADMIN_ROLES);
+        scope.put(MASTER_ADMIN, Collections.unmodifiableSet(master));
+
+        scope.put(SUPER_ADMIN, Collections.unmodifiableSet(descendants(SUPER_ADMIN)));
+        GROUP_ADMIN_ROLES.forEach(r -> scope.put(r, Collections.unmodifiableSet(descendants(r))));
+
+        SEARCH_SCOPE = Collections.unmodifiableMap(scope);
+    }
+
+    private UserListAccessPolicy() {}
+
+    private static Set<SystemRole> secondaryRoleCallers() {
+        Set<SystemRole> callers = EnumSet.of(SUPER_ADMIN);
+        callers.addAll(GROUP_ADMIN_ROLES);
+        return Collections.unmodifiableSet(callers);
+    }
+
+    /** All roles reachable from root through ROLE_HIERARCHY (cycle safe, e.g. BIZ_SUPPORT -> BIZ_SUPPORT). */
+    private static Set<SystemRole> descendants(SystemRole root) {
+        Set<SystemRole> result = EnumSet.noneOf(SystemRole.class);
+        Deque<SystemRole> queue = new ArrayDeque<>(List.of(root));
+        while (!queue.isEmpty()) {
+            SystemRole current = queue.poll();
+            for (SystemRole child : ROLE_HIERARCHY.getOrDefault(current, Set.of())) {
+                if (result.add(child)) {
+                    queue.add(child);
+                }
+            }
+        }
+        return result;
+    }
+
+    /** Null-safe lookup (SystemRole.fromValue throws on unknown values, tokens may carry other roles). */
+    public static Optional<SystemRole> toSystemRole(String value) {
+        return Arrays.stream(SystemRole.values())
+                .filter(r -> r.getValue().equalsIgnoreCase(value))
+                .findFirst();
+    }
+
+    /** First role in the token that is allowed to use the user list API. */
+    public static SystemRole resolveCallerRole(List<String> tokenRoles) {
+        return resolveCallerRole(tokenRoles, SEARCH_SCOPE.keySet());
+    }
+
+    /** First role in the token that is one of the permitted roles; otherwise access denied. */
+    public static SystemRole resolveCallerRole(List<String> tokenRoles, Set<SystemRole> permittedCallers) {
+        return Optional.ofNullable(tokenRoles).orElse(List.of()).stream()
+                .map(UserListAccessPolicy::toSystemRole)
+                .flatMap(Optional::stream)
+                .filter(permittedCallers::contains)
+                .findFirst()
+                .orElseThrow(() -> new AdminPortalException(ACCESS_DENIED_ERROR_CODE, ACCESS_DENIED_ERROR_MESSAGE));
+    }
+
+    /**
+     * Role codes to filter the view on = (roles of the requested list type) ∩ (roles the caller may see),
+     * optionally narrowed by the "Role" dropdown.
+     */
+    public static Set<String> resolveRoleCodes(SystemRole caller, UserListType listType, String requestedRoleCode) {
+        Set<SystemRole> allowed = SEARCH_SCOPE.getOrDefault(caller, Set.of());
+
+        Set<SystemRole> forType = new HashSet<>(switch (listType) {
+            case SUPER_ADMIN -> Set.of(SUPER_ADMIN);
+            case GROUP_ADMIN -> GROUP_ADMIN_ROLES;
+            case ROLE_USER -> allowed.stream()
+                    .filter(r -> r != SUPER_ADMIN && !GROUP_ADMIN_ROLES.contains(r))
+                    .collect(Collectors.toSet());
+        });
+        forType.retainAll(allowed);
+
+        if (forType.isEmpty()) {
+            throw new AdminPortalException(ACCESS_DENIED_ERROR_CODE, ACCESS_DENIED_ERROR_MESSAGE);
+        }
+        if (StringUtils.isNotBlank(requestedRoleCode)) {
+            SystemRole requested = SystemRole.fromValue(requestedRoleCode);
+            if (!forType.contains(requested)) {
+                throw new AdminPortalException(ACCESS_DENIED_ERROR_CODE, ACCESS_DENIED_ERROR_MESSAGE);
+            }
+            return Set.of(requested.getValue());
+        }
+        return forType.stream().map(SystemRole::getValue).collect(Collectors.toSet());
+    }
+
+    /**
+     * Primary-role codes whose secondary assignments the caller may see.
+     *   SUPER_ADMIN -> all roles below him (all groups)
+     *   GROUP ADMIN -> roles of his own group's hierarchy
+     * MASTER_ADMIN (and anyone else) is denied. Optionally narrowed by the "Primary Role" filter.
+     */
+    public static Set<String> resolveSecondaryScopeRoleCodes(SystemRole caller, String requestedPrimaryRoleCode) {
+        Set<SystemRole> allowed = SECONDARY_ROLE_CALLERS.contains(caller)
+                ? SEARCH_SCOPE.getOrDefault(caller, Set.of())
+                : Set.of();
+        if (allowed.isEmpty()) {
+            throw new AdminPortalException(ACCESS_DENIED_ERROR_CODE, ACCESS_DENIED_ERROR_MESSAGE);
+        }
+        if (StringUtils.isNotBlank(requestedPrimaryRoleCode)) {
+            SystemRole requested = SystemRole.fromValue(requestedPrimaryRoleCode);
+            if (!allowed.contains(requested)) {
+                throw new AdminPortalException(ACCESS_DENIED_ERROR_CODE, ACCESS_DENIED_ERROR_MESSAGE);
+            }
+            return Set.of(requested.getValue());
+        }
+        return allowed.stream().map(SystemRole::getValue).collect(Collectors.toSet());
+    }
+}
+
+
+
+
+
+
+
+
+------------------------
+package com.epay.admin.portal.controller;
+
+import com.epay.admin.portal.model.request.AdminSecondaryRoleListRequest;
+import com.epay.admin.portal.model.response.AdminPortalResponse;
+import com.epay.admin.portal.model.response.SecondaryRoleListDto;
+import com.epay.admin.portal.service.AdminSecondaryRoleListService;
+import io.swagger.v3.oas.annotations.Operation;
+import lombok.RequiredArgsConstructor;
+import org.springframework.data.domain.Pageable;
+import org.springframework.data.domain.Sort;
+import org.springframework.data.web.PageableDefault;
+import org.springframework.security.access.prepost.PreAuthorize;
+import org.springframework.web.bind.annotation.*;
+
+import static com.epay.admin.portal.util.AdminPortalConstants.FIFTY_LENGTH;
+
+@RestController
+@RequestMapping("/admin/secondary-roles")
+@RequiredArgsConstructor
+public class AdminSecondaryRoleListController {
+
+    private final AdminSecondaryRoleListService adminSecondaryRoleListService;
+
+    @PreAuthorize("hasAnyRole('SUPER_ADMIN','BIZ_GROUP_ADMIN','BANK_IT_GROUP_ADMIN','OPS_ITDCR_GROUP_ADMIN','CMD_GROUP_ADMIN')")
+    @PostMapping("/list")
+    @Operation(summary = "Get list of secondary role assignments",
+               description = "Super Admin: Approve Secondary Role Admin/User (all groups). "
+                           + "Group Admin: Assign Secondary Role Admin/User (own group only).")
+    public AdminPortalResponse<SecondaryRoleListDto> getSecondaryRoleList(
+            @RequestBody AdminSecondaryRoleListRequest request,
+            @PageableDefault(size = FIFTY_LENGTH, sort = "roleCreatedAt", direction = Sort.Direction.DESC) Pageable pageable) {
+        return adminSecondaryRoleListService.getSecondaryRoleList(request, pageable);
+    }
+}
+
+--------------------------
+package com.epay.admin.portal.service;
+
+import com.epay.admin.portal.entity.admin.VwUserRoleList;
+import com.epay.admin.portal.enums.AuthStatus;
+import com.epay.admin.portal.enums.SystemRole;
+import com.epay.admin.portal.exception.AdminPortalException;
+import com.epay.admin.portal.model.request.AdminSecondaryRoleListRequest;
+import com.epay.admin.portal.model.response.AdminPortalResponse;
+import com.epay.admin.portal.model.response.SecondaryRoleListDto;
+import com.epay.admin.portal.repository.BusinessRolesMasterRepository;
+import com.epay.admin.portal.repository.VwUserRoleListRepository;
+import com.epay.admin.portal.specification.SecondaryRoleListSpecification;
+import com.epay.admin.portal.util.EPayIdentityUtil;
+import com.epay.admin.portal.util.UserListAccessPolicy;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.lang3.StringUtils;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.Pageable;
+import org.springframework.data.jpa.domain.Specification;
+import org.springframework.http.HttpStatus;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.text.MessageFormat;
+import java.util.Set;
+import java.util.UUID;
+
+import static com.epay.admin.portal.util.ErrorConstants.*;   // INVALID_ENUM_ERROR_CODE / MESSAGE - adjust imports
+
+@Slf4j
+@Service
+@RequiredArgsConstructor
+public class AdminSecondaryRoleListService {
+
+    private final VwUserRoleListRepository vwUserRoleListRepository;
+    private final BusinessRolesMasterRepository businessRolesMasterRepository;
+
+    @Transactional(readOnly = true)
+    public AdminPortalResponse<SecondaryRoleListDto> getSecondaryRoleList(AdminSecondaryRoleListRequest request, Pageable pageable) {
+
+        // 1. who is calling - only Super Admin and Group Admins are allowed here
+        SystemRole caller = UserListAccessPolicy.resolveCallerRole(
+                EPayIdentityUtil.getUserPrincipal().getUserRole(), UserListAccessPolicy.SECONDARY_ROLE_CALLERS);
+        log.debug("Secondary role list requested by role {}", caller);
+
+        // 2. primary roles the caller may see (optionally narrowed by the Primary Role filter)
+        Set<String> primaryRoleCodes = UserListAccessPolicy.resolveSecondaryScopeRoleCodes(caller, request.getPrimaryRoleCode());
+
+        // 3. group admins are locked to their own group
+        UUID groupId = UserListAccessPolicy.GROUP_ADMIN_ROLES.contains(caller)
+                ? businessRolesMasterRepository.findBusinessGroupIdByBrCode(caller.getValue())
+                    .orElseThrow(() -> new AdminPortalException(UserListAccessPolicy.ACCESS_DENIED_ERROR_CODE,
+                            UserListAccessPolicy.ACCESS_DENIED_ERROR_MESSAGE))
+                : null;
+
+        // 4. validate / parse the remaining filters
+        String secondaryRoleCode = StringUtils.isBlank(request.getSecondaryRoleCode())
+                ? null : SystemRole.fromValue(request.getSecondaryRoleCode()).getValue();
+
+        Specification<VwUserRoleList> specification = SecondaryRoleListSpecification.searchSecondaryRoles(
+                request, primaryRoleCodes, groupId, secondaryRoleCode,
+                parseActive(request.getStatus()), parseAuthStatus(request.getAuthStatus()));
+
+        Page<SecondaryRoleListDto> page = vwUserRoleListRepository.findAll(specification, pageable).map(this::toDto);
+
+        return AdminPortalResponse.<SecondaryRoleListDto>builder()
+                .status(HttpStatus.OK.value())
+                .data(page.getContent())
+                .count((long) page.getNumberOfElements())
+                .total(page.getTotalElements())
+                .build();
+    }
+
+    /** Active assignments by default; send status=INACTIVE to see inactive (e.g. rejected) ones. */
+    private Boolean parseActive(String status) {
+        if (StringUtils.isBlank(status) || "ACTIVE".equalsIgnoreCase(status)) return Boolean.TRUE;
+        if ("INACTIVE".equalsIgnoreCase(status)) return Boolean.FALSE;
+        throw new AdminPortalException(INVALID_ENUM_ERROR_CODE, MessageFormat.format(INVALID_ENUM_ERROR_MESSAGE, "Status"));
+    }
+
+    private AuthStatus parseAuthStatus(String authStatus) {
+        return StringUtils.isBlank(authStatus) ? null : AuthStatus.getMerchantRisK(authStatus);
+    }
+
+    private SecondaryRoleListDto toDto(VwUserRoleList v) {
+        return SecondaryRoleListDto.builder()
+                .userRoleId(toStr(v.getUserRoleId()))
+                .primaryUserId(toStr(v.getUserId()))
+                .primaryAdId(v.getAdId())
+                .primaryName(v.getFullName())
+                .primaryRoleId(toStr(v.getRoleId()))
+                .primaryRoleCode(v.getRoleCode())
+                .primaryRoleName(v.getRoleName())
+                .secondaryUserId(toStr(v.getSecondaryUserId()))
+                .secondaryAdId(v.getSecondaryAdId())
+                .secondaryName(v.getSecondaryFullName())
+                .secondaryRoleId(toStr(v.getSecondaryRoleId()))
+                .secondaryRoleCode(v.getSecondaryRoleCode())
+                .secondaryRoleName(v.getSecondaryRoleName())
+                .groupId(toStr(v.getGroupId()))
+                .groupCode(v.getGroupCode())
+                .groupName(v.getGroupName())
+                .fromDate(v.getAssignedFromDate())
+                .toDate(v.getAssignedToDate())
+                .remarks(v.getRemark())
+                .createdDate(v.getRoleCreatedAt())
+                .status(Boolean.TRUE.equals(v.getIsActive()) ? "ACTIVE" : "INACTIVE")
+                .authStatus(v.getAuthStatus() == null ? null : v.getAuthStatus().name())
+                .build();
+    }
+
+    private String toStr(UUID id) {
+        return id == null ? null : id.toString();
+    }
+}
+-----------------------------
+
+package com.epay.admin.portal.specification;
+
+import com.epay.admin.portal.entity.admin.VwUserRoleList;
+import com.epay.admin.portal.enums.AuthStatus;
+import com.epay.admin.portal.model.request.AdminSecondaryRoleListRequest;
+import org.apache.commons.lang3.StringUtils;
+import org.springframework.data.jpa.domain.Specification;
+
+import java.util.Set;
+import java.util.UUID;
+
+import static com.epay.admin.portal.util.AdminPortalConstants.LIKE_ALL_STRING_FORMATTER;
+
+public class SecondaryRoleListSpecification {
+
+    private SecondaryRoleListSpecification() {}
+
+    /**
+     * @param primaryRoleCodes roles of the primary user the caller may see (already validated)
+     * @param groupId          non-null only for group admins -> primary user's group must be theirs
+     * @param secondaryRoleCode validated secondary role filter (nullable)
+     */
+    public static Specification<VwUserRoleList> searchSecondaryRoles(AdminSecondaryRoleListRequest request,
+                                                                     Set<String> primaryRoleCodes, UUID groupId,
+                                                                     String secondaryRoleCode, Boolean active,
+                                                                     AuthStatus authStatus) {
+        return Specification.where(isSecondaryAssignment())
+                .and(hasPrimaryRoleCodeIn(primaryRoleCodes))
+                .and(hasGroupId(groupId))
+                .and(hasSecondaryRoleCode(secondaryRoleCode))
+                .and(likeIgnoreCase("adId", request.getPrimaryAdId()))
+                .and(likeIgnoreCase("fullName", request.getPrimaryName()))
+                .and(likeIgnoreCase("secondaryAdId", request.getSecondaryAdId()))
+                .and(likeIgnoreCase("secondaryFullName", request.getSecondaryName()))
+                .and(hasActive(active))
+                .and(hasAuthStatus(authStatus));
+    }
+
+    /** Secondary assignment rows only: not a primary role and a secondary user is set. */
+    public static Specification<VwUserRoleList> isSecondaryAssignment() {
+        return (root, query, cb) -> cb.and(
+                cb.isFalse(root.<Boolean>get("isPrimary")),
+                cb.isNotNull(root.get("secondaryUserId")));
+    }
+
+    public static Specification<VwUserRoleList> hasPrimaryRoleCodeIn(Set<String> roleCodes) {
+        return (root, query, cb) -> roleCodes == null || roleCodes.isEmpty()
+                ? cb.disjunction()
+                : root.get("roleCode").in(roleCodes);
+    }
+
+    public static Specification<VwUserRoleList> hasGroupId(UUID groupId) {
+        return (root, query, cb) -> groupId == null ? cb.conjunction()
+                : cb.equal(root.get("groupId"), groupId);
+    }
+
+    public static Specification<VwUserRoleList> hasSecondaryRoleCode(String secondaryRoleCode) {
+        return (root, query, cb) -> StringUtils.isBlank(secondaryRoleCode) ? cb.conjunction()
+                : cb.equal(cb.upper(root.<String>get("secondaryRoleCode")), secondaryRoleCode.trim().toUpperCase());
+    }
+
+    public static Specification<VwUserRoleList> hasActive(Boolean active) {
+        return (root, query, cb) -> active == null ? cb.conjunction()
+                : cb.equal(root.<Boolean>get("isActive"), active);
+    }
+
+    public static Specification<VwUserRoleList> hasAuthStatus(AuthStatus authStatus) {
+        return (root, query, cb) -> authStatus == null ? cb.conjunction()
+                : cb.equal(root.get("authStatus"), authStatus);
+    }
+
+    private static Specification<VwUserRoleList> likeIgnoreCase(String field, String value) {
+        return (root, query, cb) -> StringUtils.isBlank(value) ? cb.conjunction()
+                : cb.like(cb.lower(root.<String>get(field)),
+                          String.format(LIKE_ALL_STRING_FORMATTER, value.trim().toLowerCase()));
+    }
+}
+--------------------------
+
+package com.epay.admin.portal.model.request;
+
+import com.fasterxml.jackson.annotation.JsonInclude;
+import lombok.AllArgsConstructor;
+import lombok.Data;
+import lombok.NoArgsConstructor;
+
+/** Filters of "Approve Secondary Role Admin/User" and "Assign Secondary Role Admin/User". */
+@Data
+@AllArgsConstructor
+@NoArgsConstructor
+@JsonInclude(JsonInclude.Include.NON_NULL)
+public class AdminSecondaryRoleListRequest {
+    private String primaryAdId;
+    private String primaryName;
+    private String primaryRoleCode;
+    private String secondaryRoleCode;
+    private String secondaryAdId;
+    private String secondaryName;
+    private String authStatus;   // APPROVED | PENDING_FOR_AUTHORIZATION | PENDING | REJECTED
+    private String status;       // ACTIVE | INACTIVE  (defaults to ACTIVE when not sent)
+}
+
+--------------------
+
+package com.epay.admin.portal.model.response;
+
+import com.fasterxml.jackson.annotation.JsonInclude;
+import lombok.Builder;
+import lombok.Data;
+
+@Data
+@Builder
+@JsonInclude(JsonInclude.Include.NON_NULL)
+public class SecondaryRoleListDto {
+    private String userRoleId;          // id of the secondary assignment (use it for approve / reject)
+
+    // primary user (the one whose task is assigned)
+    private String primaryUserId;
+    private String primaryAdId;
+    private String primaryName;
+    private String primaryRoleId;
+    private String primaryRoleCode;
+    private String primaryRoleName;
+
+    // secondary user (the one the task is assigned to)
+    private String secondaryUserId;
+    private String secondaryAdId;
+    private String secondaryName;
+    private String secondaryRoleId;
+    private String secondaryRoleCode;
+    private String secondaryRoleName;
+
+    private String groupId;
+    private String groupCode;
+    private String groupName;
+
+    private Long fromDate;              // assignment start (epoch millis)
+    private Long toDate;                // assignment end   (epoch millis)
+    private String remarks;
+
+    private Long createdDate;           // when the assignment was created
+    private String status;              // ACTIVE / INACTIVE
+    private String authStatus;          // APPROVED / PENDING_FOR_AUTHORIZATION / ...
+}
