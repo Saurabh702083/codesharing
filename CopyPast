@@ -1,3 +1,321 @@
+Admin User List APIs: Technical Documentation
+
+1. Background
+
+The admin service has three admin levels:
+
+• Master Admin is created by the system. It creates Super Admins and approves Group Admins.
+• Super Admin creates Group Admins. It approves users and admins created under the groups, and approves secondary role assignments.
+• Group Admin manages only its own group. It creates users and admins for the roles in that group, and assigns secondary roles.
+
+Each admin screen shows a list with filters. Instead of one API per screen, we built two common fetch APIs on top of one database view. What each caller can see is decided by the logged-in user's role, taken from the JWT.
+
+#	API	Purpose
+1	User/Admin List API	Lists super admins, group admins, and role admins/users
+2	Secondary Role List API	Lists secondary role assignments (a task assigned to another user for a period)
+
+2. API 1: User/Admin List
+
+2.1 Description
+
+This API returns the paginated, filtered list of users with their role, group, and user-role status. One API serves five screens. The listType field in the request tells it which screen is calling. Only primary roles are listed.
+
+2.2 Endpoint details
+
+Item	Value
+URL	POST /admin/user-roles/list
+Authentication	JWT. The role comes from the token via EPayIdentityUtil
+Authorization	@PreAuthorize for MASTER_ADMIN, SUPER_ADMIN, BIZ_GROUP_ADMIN, BANK_IT_GROUP_ADMIN, OPS_ITDCR_GROUP_ADMIN, CMD_GROUP_ADMIN
+Pagination	Query params page, size, sort. Default: size 50, sorted by userCreatedAt DESC
+Sort fields	Entity field names, for example userCreatedAt, fullName, adId
+
+2.3 Screen to request mapping
+
+Screen	Logged-in role	listType	Rows returned
+Manage Super Admins	Master Admin	SUPER_ADMIN	Users whose primary role is Super Admin
+Approve Group Admins	Master Admin	GROUP_ADMIN	Users whose primary role is a group admin of any group
+Manage Group Admins	Super Admin	GROUP_ADMIN	Same as above
+Approve Role Admins/Users	Super Admin	ROLE_USER	Admins and users of all groups
+Manage Role Admins/Users	Group Admin	ROLE_USER	Admins and users of the caller's own group only
+
+2.4 Request body
+
+Field	Type	Required	Description
+listType	Enum	Yes	SUPER_ADMIN, GROUP_ADMIN or ROLE_USER
+adId	String	No	AD ID, partial and case-insensitive match
+name	String	No	First name plus last name, partial match
+emailId	String	No	Partial match
+designation	String	No	Partial match
+groupName	String	No	Exact match, ignoring case
+roleCode	String	No	A role code such as BIZ_SUPPORT. It must be inside the caller's allowed roles
+status	String	No	ACTIVE or INACTIVE (user-role status)
+authStatus	String	No	APPROVED, PENDING_FOR_AUTHORIZATION, PENDING, REJECTED
+from	Long	No	Created date from (epoch millis)
+to	Long	No	Created date to (epoch millis)
+
+Sample request:
+
+POST /admin/user-roles/list?page=0&size=50
+{
+  "listType": "GROUP_ADMIN",
+  "groupName": "Bank IT",
+  "authStatus": "PENDING_FOR_AUTHORIZATION"
+}
+
+2.5 Response
+
+The response is AdminPortalResponse<UserRoleListDto>. count is the number of records in this page. total is the number of records matching the filter.
+
+{
+  "status": 200,
+  "data": [
+    {
+      "userRoleId": "4a879c41-0099-5fe0-e063-7c86b10a04d0",
+      "userId": "4a879c41-0088-5fe0-e063-7c86b10a04d0",
+      "adId": "345678913",
+      "name": "Manoj Kumar",
+      "designation": "Manager",
+      "emailId": "manoj@gmail.com",
+      "phoneNumber": "9875645897",
+      "roleId": "4a879c41-001e-5fe0-e063-7c86b10a04d0",
+      "roleCode": "BANK_IT_GROUP_ADMIN",
+      "roleName": "Bank IT Group Admin",
+      "groupId": "4a879c41-0017-5fe0-e063-7c86b10a04d0",
+      "groupCode": "BANK_IT",
+      "groupName": "Bank IT",
+      "createdDate": 1706054400000,
+      "status": "ACTIVE",
+      "authStatus": "PENDING_FOR_AUTHORIZATION",
+      "userStatus": "ACTIVE"
+    }
+  ],
+  "count": 1,
+  "total": 1
+}
+Response field	Meaning
+userRoleId	ID of the USER_ROLE record. Use it for approve and reject
+userId	ID of the user
+status	Status of the user-role record: ACTIVE or INACTIVE
+authStatus	Approval status of the user-role record
+userStatus	Status of the user in the USERS table
+createdDate	User created date (epoch millis)
+
+3. API 2: Secondary Role List
+
+3.1 Description
+
+A secondary role assignment means the task of one user (the primary user) is assigned to another user (the secondary user) for a period, for example during leave or training. This API lists those assignments with their duration, remarks, and approval status. By default it returns only active assignments.
+
+3.2 Endpoint details
+
+Item	Value
+URL	POST /admin/secondary-roles/list
+Authorization	SUPER_ADMIN and the four group admin roles. Master Admin is denied
+Pagination	Default: size 50, sorted by roleCreatedAt DESC
+Screen	Logged-in role	Rows returned
+Approve Secondary Role Admin/User	Super Admin	Assignments of all groups
+Assign Secondary Role Admin/User	Group Admin	Assignments whose primary user belongs to the caller's group
+
+There is no listType field. The caller's role alone decides the scope.
+
+3.3 Request body
+
+Field	Type	Description
+primaryAdId	String	Partial match on the primary user's AD ID
+primaryName	String	Partial match on the primary user's name
+primaryRoleCode	String	The primary user's role. Must be within the caller's allowed roles
+secondaryRoleCode	String	The secondary user's role. Must be a valid role
+secondaryAdId	String	Partial match on the secondary user's AD ID
+secondaryName	String	Partial match on the secondary user's name
+authStatus	String	APPROVED, PENDING_FOR_AUTHORIZATION, PENDING, REJECTED
+status	String	ACTIVE (default) or INACTIVE
+
+Sample request:
+
+POST /admin/secondary-roles/list?page=0&size=50
+{
+  "primaryRoleCode": "ONBOARDING_MANAGER",
+  "secondaryName": "gaurav",
+  "authStatus": "PENDING_FOR_AUTHORIZATION"
+}
+
+3.4 Response
+
+{
+  "status": 200,
+  "data": [
+    {
+      "userRoleId": "4a879c41-00a1-5fe0-e063-7c86b10a04d0",
+      "primaryUserId": "4a879c41-0090-5fe0-e063-7c86b10a04d0",
+      "primaryAdId": "345678913",
+      "primaryName": "Subratho Gosh",
+      "primaryRoleId": "4a879c41-0021-5fe0-e063-7c86b10a04d0",
+      "primaryRoleCode": "ONBOARDING_MANAGER",
+      "primaryRoleName": "Onboarding Manager",
+      "secondaryUserId": "4a879c41-0091-5fe0-e063-7c86b10a04d0",
+      "secondaryAdId": "345678914",
+      "secondaryName": "Gaurav A",
+      "secondaryRoleId": "4a879c41-0024-5fe0-e063-7c86b10a04d0",
+      "secondaryRoleCode": "CHANNEL_MANAGER",
+      "secondaryRoleName": "Channel Manager",
+      "groupId": "4a879c41-0016-5fe0-e063-7c86b10a04d0",
+      "groupCode": "BIZ",
+      "groupName": "Business Support",
+      "fromDate": 1707004800000,
+      "toDate": 1707350400000,
+      "remarks": "Attending training",
+      "createdDate": 1706054400000,
+      "status": "ACTIVE",
+      "authStatus": "PENDING_FOR_AUTHORIZATION"
+    }
+  ],
+  "count": 1,
+  "total": 1
+}
+Response field	Meaning
+userRoleId	ID of the assignment record. Use it for approve and reject
+primary*	The user whose task is assigned, with his role
+secondary*	The user the task is assigned to, with his own role
+fromDate, toDate	Duration of the assignment (epoch millis)
+remarks	Reason, for example "On Leave"
+
+4. Database design
+
+Both APIs read from one read-only view, VW_USER_ROLE_LIST. It has one row per USER_ROLE record.
+
+Joins used in the view
+
+• USER_ROLE is joined to USERS on user ID, so user details are available.
+• USER_ROLE is joined to BUSINESS_ROLES_MASTER on role ID, so role code and name are available.
+• BUSINESS_ROLES_MASTER is joined to BUSINESS_GROUP_MASTER on business group ID, so group details are available. This is a LEFT JOIN.
+• Secondary assignment rows (IS_PRIMARY = 0) are also joined to the secondary user's USERS row.
+• Those same rows are joined to the secondary user's active primary role, to get the secondary role. This join is conditioned on IS_PRIMARY = 0, so normal rows are never duplicated.
+• Soft-deleted users and user-roles (DELETED_AT set) are excluded.
+
+How a row is read
+
+Row type	Meaning
+IS_PRIMARY = 1	The user's normal role. Secondary columns are null. Used by API 1
+IS_PRIMARY = 0	A secondary role assignment. Used by API 2
+
+For an assignment row, the user, role and group columns describe the primary user. The SECONDARY_* columns describe the user the task is assigned to. ASSIGNED_FROM_DATE, ASSIGNED_TO_DATE and REMARK hold the duration and reason. IS_ACTIVE and AUTH_STATUS describe the assignment itself.
+
+It is a normal view, not a materialized view, because approval screens need real-time AUTH_STATUS.
+
+5. Development steps
+
+1. Analyse screens and tables. List the filters and columns of each screen. Map them to USERS, USER_ROLE, BUSINESS_ROLES_MASTER and BUSINESS_GROUP_MASTER.
+2. Create the database view VW_USER_ROLE_LIST with all the columns needed by the screens. Extend it later with secondary-assignment columns, using CREATE OR REPLACE VIEW.
+3. Create the read-only entity VwUserRoleList, mapped to the view with @Immutable. Its ID is userRoleId. Keep ddl-auto at none or validate.
+4. Create the repository VwUserRoleListRepository, extending JpaRepository and JpaSpecificationExecutor.
+5. Create the request and response classes. These are AdminUserListRequest, UserRoleListDto, AdminSecondaryRoleListRequest, and SecondaryRoleListDto, and the responses are wrapped in AdminPortalResponse.
+6. Create the access policy UserListAccessPolicy. It builds the role scope of each admin from ROLE_HIERARCHY (see section 7).
+7. Create the specifications UserRoleListSpecification and SecondaryRoleListSpecification. Each filter returns a no-op condition when its value is empty, and all filters are combined with AND.
+8. Create the services. They read the caller's role from the JWT, validate access, apply the group lock, parse the filters, query through the specification and map to the DTO.
+9. Create the controllers with @PreAuthorize, @RequestBody and @PageableDefault.
+10. Test the following cases for each role:
+   ◦ Allowed and denied lists.
+   ◦ Each filter on its own and combined.
+   ◦ Pagination and sorting.
+   ◦ A group admin never receives data from another group.
+
+6. What the API does (request flow)
+
+1. The client sends the request with the JWT.
+2. @PreAuthorize checks that the role is allowed to call the endpoint.
+3. The service reads the role list from the token (EPayIdentityUtil.getUserPrincipal().getUserRole()) and finds the caller's admin role.
+4. The access policy works out which role codes the caller may see for the requested list.
+5. For a group admin, the service finds the caller's group ID from his own role code and forces it as a filter.
+6. The request filters are validated and parsed (status, auth status, role codes).
+7. The specification builds the query on the view: role codes, group, and all the text, status and date filters.
+8. The repository returns a Page. The service maps it to DTOs and builds AdminPortalResponse with count and total.
+
+7. Role and type validation
+
+7.1 Role scope map
+
+ROLE_HIERARCHY (parent role to child roles) is the base for validation. The policy class turns it into SEARCH_SCOPE, a map from each caller role to every role that caller may see. It walks the hierarchy through all levels and is safe against loops such as BIZ_SUPPORT pointing to itself.
+
+Caller	Roles the caller can see
+MASTER_ADMIN	SUPER_ADMIN and the four group admins only (set explicitly, because the hierarchy only maps Master to Super Admin)
+SUPER_ADMIN	The four group admins plus every role below them
+Each group admin	Only the roles below that group admin
+Any other role	Nothing, so access is denied
+
+7.2 Joining the requested list type with the caller's role
+
+The role codes used in the query come from an intersection:
+
+roles of the requested listType  ∩  roles the caller is allowed to see
+
+Roles per listType:
+
+• SUPER_ADMIN means only the SUPER_ADMIN role.
+• GROUP_ADMIN means the four group admin roles.
+• ROLE_USER means everything in the caller's scope except super admin and group admins.
+
+If the intersection is empty, the API throws AdminPortalException with ADMIN_ACCESS_DENIED. If the client also sends roleCode, it must be inside the intersection, otherwise access is denied. The resulting codes are applied as ROLE_CODE IN (...) on the view.
+
+Caller	listType	Result
+Master Admin	SUPER_ADMIN	Allowed (Super Admin)
+Master Admin	GROUP_ADMIN	Allowed (the 4 group admins)
+Master Admin	ROLE_USER	Denied
+Super Admin	SUPER_ADMIN	Denied
+Super Admin	GROUP_ADMIN	Allowed
+Super Admin	ROLE_USER	Allowed (all groups)
+Group Admin	ROLE_USER	Allowed (own group roles)
+Group Admin	GROUP_ADMIN	Denied
+
+7.3 Secondary role validation
+
+• Only SUPER_ADMIN and the group admins can call the secondary-role API.
+• The allowed primary roles come from the same SEARCH_SCOPE.
+• A primaryRoleCode outside that set is denied.
+• secondaryRoleCode is only checked for being a valid role.
+
+7.4 Group lock for group admins
+
+Role validation alone limits the kind of roles a caller can see. For a group admin there is a second guard. The service reads the group ID of the caller's own role from BUSINESS_ROLES_MASTER.BUSINESS_GROUP_ID and adds GROUP_ID = <that group> to the query. A group admin therefore never sees another group, even if the hierarchy map is wrong.
+
+8. Errors
+
+Case	Error
+Caller role not allowed, wrong list type, role code out of scope	ADMIN_ACCESS_DENIED: "You are not allowed to view this list"
+listType missing (API 1)	Validation error: "listType is required"
+from greater than to (API 1)	Invalid request error
+Invalid status, authStatus, or role code	Invalid enum error from the global exception handler
+
+All errors use AdminPortalException and the existing global exception handler.
+
+9. Assumptions and open points
+
+• Only primary roles are listed in API 1.
+• status and authStatus come from the USER_ROLE table. The created date filter in API 1 uses USERS.CREATED_AT.
+• In API 2, the secondary role is taken as the secondary user's own active primary role. A secondary assignment is stored as a USER_ROLE row with IS_PRIMARY = 0, where USER_ID is the primary user and SECONDARY_USER_ID is the user the task is assigned to.
+• "Active" for API 2 means USER_ROLE.IS_ACTIVE = 1. There is no check on USERS.STATUS.
+• Dates are epoch milliseconds.
+• Create, update, approve and reject are out of scope for these two APIs.
+
+I can also turn this into an editable doc you can share or download as Word or PDF, if you'd like.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 -- =====================================================================
 -- VW_USER_ROLE_LIST  (v2 - adds secondary role assignment columns)
 -- Safe to run on top of 01_create_vw_user_role_list.sql (CREATE OR REPLACE).
