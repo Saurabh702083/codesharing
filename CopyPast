@@ -1,1 +1,297 @@
 
+@PreAuthorize("hasAnyRole('MASTER_ADMIN','SUPER_ADMIN','BIZ_GROUP_ADMIN','BANK_IT_GROUP_ADMIN','OPS_ITDCR_GROUP_ADMIN','CMD_GROUP_ADMIN')")
+    @PostMapping("/list/{roleType}")
+    @Operation(summary = "Get list of admins/users", description = "Single list API for Manage/Approve Super Admins, Group Admins and Role Admins/Users.")
+    public AdminPortalResponse<UserListDto> getUserRoleList(@PathVariable("roleType") String roleType, @Valid @RequestBody UserFilterRequest request, @PageableDefault(size = FIFTY_LENGTH, sort = "userCreatedAt", direction = Sort.Direction.DESC) Pageable pageable) {
+        logger.info("Request to users list from : {}", roleType);
+        return userManagementService.getUserRoleList(request,roleType, pageable);
+    }
+
+
+
+ @Transactional(readOnly = true)
+    public AdminPortalResponse<UserListDto> getUserRoleList(UserFilterRequest request, String roleType, Pageable pageable) {
+        // 1. validate request.
+        logger.info("Validate user role request.");
+        userManagementValidator.validateUserRoleSearchRequest(request, roleType);
+        request.getSearchType().forEach(RoleType::valueOf);
+        //
+        RoleType roleListType = RoleType.valueOf(request.getSearchType().getFirst());
+
+        // 2. Get who is calling (from the token)
+        SystemRole loggedRole = AdminPortalUtil.getCallerRole(EPayIdentityUtil.getUserPrincipal().getUserRole());
+        logger.info("User list requested by role {} for listType {}", loggedRole, roleListType);
+
+        // 3. what may they see for this list type
+//        Set<String> roleCodes = AdminPortalUtil.roleCodesAccess(loggedRole, roleListType, request.getRoleCode());
+//        logger.info("Set of role caller can access by role {} are : {}", loggedRole, roleCodes);
+
+        // 4. Get groupId to lock group admins  to their own group
+        UUID groupId = AdminPortalUtil.GROUP_ADMIN_ROLES.contains(loggedRole) ? userManagementDao.getBusinessGroupId(loggedRole.getValue())
+                .orElseThrow(() -> new AdminPortalException(ACCESS_DENIED_ERROR_CODE, ACCESS_DENIED_ERROR_MESSAGE)) : null;
+
+        // 5. Fetch user list.
+        logger.info("Fetching users list.");
+        Specification<VwUserRoleList> specification = UserRoleListSpecification.searchUserRoles(request, Collections.singleton(request.getRoleCode()), groupId, request.getIsActive(), parseAuthStatus(request.getAuthStatus()));
+        Page<UserListDto> page = userManagementDao.fetchUser(specification, pageable);
+        return AdminPortalResponse.<UserListDto>builder().status(SUCCESS_RESPONSE_CODE).data(page.getContent()).count((long) page.getNumberOfElements()).total(page.getTotalElements()).build();
+    }
+
+
+
+public class UserRoleListSpecification {
+
+
+    /**
+     * @param roleCodes  roles the caller may see for this list (already validated)
+     * @param groupId    non-null only for group admins -> restricts to their own group
+     * @param active     parsed status filter (null = no filter)
+     * @param authStatus parsed auth status filter (null = no filter)
+     */
+    public static Specification<VwUserRoleList> searchUserRoles(UserFilterRequest request, Set<String> roleCodes, UUID groupId, Boolean active, AuthStatus authStatus) {
+        return Specification.where(isPrimaryRole())
+                .and(hasRoleCodeIn(roleCodes))
+                .and(hasGroupId(groupId))
+                .and(hasGroupName(request.getGroupCode()))
+                .and(likeIgnoreCase("adId", request.getAdId()))
+                .and(likeIgnoreCase("fullName", request.getName()))
+                .and(likeIgnoreCase("emailId", request.getEmailId()))
+                .and(likeIgnoreCase("designation", request.getDesignation()))
+                .and(hasActive(active))
+                .and(hasAuthStatus(authStatus))
+                .and(hasFrom(request.getFrom()))
+                .and(hasTo(request.getTo()));
+    }
+
+    public static Specification<VwUserRoleList> isPrimaryRole() {
+        return (root, query, cb) -> cb.isTrue(root.<Boolean>get("isPrimary"));
+    }
+
+    public static Specification<VwUserRoleList> hasRoleCodeIn(Set<String> roleCodes) {
+        return (root, query, cb) -> roleCodes == null || roleCodes.isEmpty()
+                ? cb.disjunction()
+                : root.get("roleCode").in(roleCodes);
+    }
+
+    public static Specification<VwUserRoleList> hasGroupId(UUID groupId) {
+        return (root, query, cb) -> groupId == null ? cb.conjunction() : cb.equal(root.get("groupId"), groupId);
+    }
+
+    public static Specification<VwUserRoleList> hasGroupName(String groupName) {
+        return (root, query, cb) -> StringUtils.isBlank(groupName) ? cb.conjunction()
+                : cb.equal(cb.lower(root.<String>get("groupName")), groupName.trim().toLowerCase());
+    }
+
+    public static Specification<VwUserRoleList> hasActive(Boolean active) {
+        return (root, query, cb) -> active == null ? cb.conjunction()
+                : cb.equal(root.<Boolean>get("isActive"), active);
+    }
+
+    public static Specification<VwUserRoleList> hasAuthStatus(AuthStatus authStatus) {
+        return (root, query, cb) -> authStatus == null ? cb.conjunction()
+                : cb.equal(root.get("authStatus"), authStatus);
+    }
+
+    public static Specification<VwUserRoleList> hasFrom(Long from) {
+        return (root, query, cb) -> from == null ? cb.conjunction()
+                : cb.ge(root.get("userCreatedAt"), from);
+    }
+
+    public static Specification<VwUserRoleList> hasTo(Long to) {
+        return (root, query, cb) -> to == null ? cb.conjunction()
+                : cb.le(root.get("userCreatedAt"), to);
+    }
+
+    private static Specification<VwUserRoleList> likeIgnoreCase(String field, String value) {
+        return (root, query, cb) -> StringUtils.isBlank(value) ? cb.conjunction()
+                : cb.like(cb.lower(root.<String>get(field)),
+                String.format(LIKE_ALL_STRING_FORMATTER, value.trim().toLowerCase()));
+    }
+
+
+    /**
+     * @param primaryRoleCodes roles of the primary user the caller may see (already validated)
+     * @param groupId          non-null only for group admins -> primary user's group must be theirs
+     * @param secondaryRoleCode validated secondary role filter (nullable)
+     */
+    public static Specification<VwUserRoleList> searchSecondaryRoles(AdminSecondaryRoleListRequest request, Set<String> primaryRoleCodes, UUID groupId, String secondaryRoleCode, Boolean active, AuthStatus authStatus) {
+        return Specification.where(isSecondaryAssignment())
+                .and(hasPrimaryRoleCodeIn(primaryRoleCodes))
+                .and(hasGroupId(groupId))
+                .and(hasSecondaryRoleCode(secondaryRoleCode))
+                .and(likeIgnoreCase("adId", request.getPrimaryAdId()))
+                .and(likeIgnoreCase("fullName", request.getPrimaryName()))
+                .and(likeIgnoreCase("secondaryAdId", request.getSecondaryAdId()))
+                .and(likeIgnoreCase("secondaryFullName", request.getSecondaryName()))
+                .and(hasActive(active))
+                .and(hasAuthStatus(authStatus));
+    }
+
+
+    public static Specification<VwUserRoleList> isSecondaryAssignment() {
+        return (root, query, cb) -> cb.and(
+                cb.isFalse(root.<Boolean>get("isPrimary")),
+                cb.isNotNull(root.get("secondaryUserId")));
+    }
+
+    public static Specification<VwUserRoleList> hasPrimaryRoleCodeIn(Set<String> roleCodes) {
+        return (root, query, cb) -> roleCodes == null || roleCodes.isEmpty()
+                ? cb.disjunction()
+                : root.get("roleCode").in(roleCodes);
+    }
+
+    public static Specification<VwUserRoleList> hasSecondaryRoleCode(String secondaryRoleCode) {
+        return (root, query, cb) -> StringUtils.isBlank(secondaryRoleCode) ? cb.conjunction()
+                : cb.equal(cb.upper(root.<String>get("secondaryRoleCode")), secondaryRoleCode.trim().toUpperCase());
+    }
+
+}
+
+
+public Page<UserListDto> fetchUser(Specification<VwUserRoleList> specification, Pageable pageable) {
+        return vwUserRoleListRepository.findAll(specification,pageable).map(this::toDto);
+    }
+    public Page<SecondaryRoleListDto> fetchSecondaryUser(Specification<VwUserRoleList> specification, Pageable pageable) {
+        return vwUserRoleListRepository.findAll(specification,pageable).map(this::toSecondaryDto);
+    }
+
+    private UserListDto toDto(VwUserRoleList roleList) {
+        return UserListDto.builder().adId(roleList.getAdId()).name(roleList.getFullName()).userId(String.valueOf(roleList.getUserId()))
+                .designation(roleList.getDesignation()).emailId(roleList.getEmailId()).phoneNumber(roleList.getPhoneNumber()).primaryRoleCode(roleList.getRoleCode()).primaryRoleName(roleList.getRoleName()).userVersion(roleList.getUserVersion())
+                .groupCode(roleList.getGroupCode()).groupName(roleList.getGroupName()).createdDate(roleList.getUserCreatedAt()).isActive(roleList.getIsActive()).authStatus(roleList.getAuthStatus() == null ? null : roleList.getAuthStatus().name()).build();
+    }
+
+
+package com.epay.admin.portal.entity.admin;
+
+import com.epay.admin.portal.util.enums.AuthStatus;
+import com.epay.admin.portal.util.enums.UserType;
+import jakarta.persistence.*;
+import lombok.Data;
+import lombok.NoArgsConstructor;
+
+import java.util.UUID;
+/**
+ * Class Name: VW_USER_ROLE_LIST
+ * *
+ * Description: VW_USER_ROLE_LIST is used to user list.
+ * *
+ * Author: Saurabh Mahto(V1018841
+ * Copyright (c) 2026 [State Bank of India]
+ * All rights reserved
+ * *
+ * Version:1.0
+ */
+@Entity
+@Data
+@NoArgsConstructor
+@Table(name = "VW_USER_ROLE_LIST")
+public class VwUserRoleList {
+    @Id
+    private UUID userRoleId;
+    private UUID userId;
+    private String aggregatorCode;
+
+    @Column(name = "ADID")
+    private String adId;
+    private String firstName;
+    private String lastName;
+    private String fullName;
+    private String emailId;
+    private String phoneNumber;
+    private String designation;
+    @Enumerated(EnumType.STRING)
+    private UserType userType;
+    private String userStatus;
+    private Long userCreatedAt;
+    private String createdBy;
+
+    private Boolean isPrimary;
+    private Boolean isActive;
+    @Enumerated(EnumType.STRING)
+    private AuthStatus authStatus;
+    private String recordStatus;
+    private Long roleCreatedAt;
+    private int userVersion;
+
+    private UUID roleId;
+    private String roleCode;
+    private String roleName;
+
+    private UUID groupId;
+    private String groupCode;
+    private String groupName;
+
+    private UUID secondaryUserId;
+    @Column(name = "SECONDARY_ADID")
+    private String secondaryAdId;
+    private String secondaryFullName;
+    private UUID secondaryRoleId;
+    private String secondaryRoleCode;
+    private String secondaryRoleName;
+    private Long assignedFromDate;
+    private Long assignedToDate;
+    private String remark;
+}
+
+
+@Data
+@AllArgsConstructor
+@NoArgsConstructor
+@Builder
+@JsonInclude(JsonInclude.Include.NON_NULL)
+public class UserListDto {
+    private String userId;
+    private String adId;
+    private String name;
+    private String designation;
+    private String emailId;
+    private String phoneNumber;
+    private String primaryRoleCode;
+    private String primaryRoleName;
+    private String groupCode;
+    private String groupName;
+    private Long createdDate;
+    private int userVersion;
+    private Boolean isActive;
+    private String authStatus;
+}
+
+
+DB DATA :-
+SECONDARY_ROLE_NAME	VARCHAR2(50)
+ASSIGNED_FROM_DATE	NUMBER
+ASSIGNED_TO_DATE	NUMBER
+REMARK	VARCHAR2(500)
+SECONDARY_ROLE_ID	RAW
+SECONDARY_ROLE_CODE	VARCHAR2(50)
+USER_ROLE_ID	RAW
+USER_ID	RAW
+AGGREGATOR_CODE	VARCHAR2(50)
+ADID	VARCHAR2(100)
+FIRST_NAME	VARCHAR2(100)
+LAST_NAME	VARCHAR2(100)
+FULL_NAME	VARCHAR2(201)
+EMAIL_ID	VARCHAR2(255)
+PHONE_NUMBER	VARCHAR2(30)
+DESIGNATION	VARCHAR2(255)
+USER_TYPE	VARCHAR2(50)
+USER_STATUS	VARCHAR2(50)
+USER_CREATED_AT	NUMBER
+CREATED_BY	VARCHAR2(100)
+USER_VERSION	NUMBER(10)
+IS_PRIMARY	NUMBER(1)
+IS_ACTIVE	NUMBER(1)
+AUTH_STATUS	CHAR(1)
+RECORD_STATUS	NUMBER(1)
+ROLE_CREATED_AT	NUMBER
+ROLE_ID	RAW
+ROLE_CODE	VARCHAR2(50)
+ROLE_NAME	VARCHAR2(50)
+ROLE_TYPE	VARCHAR2(50)
+GROUP_ID	RAW
+GROUP_CODE	VARCHAR2(50)
+GROUP_NAME	VARCHAR2(50)
+SECONDARY_USER_ID	RAW
+SECONDARY_ADID	VARCHAR2(100)
+SECONDARY_FULL_NAME	VARCHAR2(201)
